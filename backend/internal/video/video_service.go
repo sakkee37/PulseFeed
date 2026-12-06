@@ -52,6 +52,7 @@ func (vs *VideoService) Publish(ctx context.Context, video *Video) error {
 
 		msg := OutboxMsg{
 			VideoID:    video.ID,
+			AuthorID:   video.AuthorID,
 			EventType:  "video_published",
 			Status:     "pending",
 			CreateTime: video.CreateTime,

@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"feedsystem_video_go/internal/feed"
 	"feedsystem_video_go/internal/middleware/rabbitmq"
 	rediscache "feedsystem_video_go/internal/middleware/redis"
 	"feedsystem_video_go/internal/video"
@@ -12,6 +13,7 @@ import (
 
 	oredis "github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 func StartOutboxPoller(db *gorm.DB, tmq *rabbitmq.TimelineMQ) {
@@ -22,31 +24,53 @@ func StartOutboxPoller(db *gorm.DB, tmq *rabbitmq.TimelineMQ) {
 
 	go func() {
 		for {
-			var messages []video.OutboxMsg
-
-			err := db.Where("status = ?", "pending").Order("create_time ASC").Limit(100).Find(&messages).Error
-
-			if err != nil || len(messages) == 0 {
-				time.Sleep(1 * time.Second)
-				continue
-			}
-
-			for _, msg := range messages {
-				err := tmq.PublishVideo(context.Background(), msg.VideoID, msg.CreateTime)
-
-				if err == nil {
-					if err := db.Delete(&msg).Error; err != nil {
-						log.Printf("删除 outbox 消息失败: id=%d, err=%v", msg.ID, err)
-					}
-				} else {
-					log.Printf("投递MQ失败: VideoID: %d, err: %v", msg.VideoID, err)
+			processed := 0
+			err := db.Transaction(func(tx *gorm.DB) error {
+				var messages []video.OutboxMsg
+				// FOR UPDATE SKIP LOCKED allows multiple API/Worker instances to poll
+				// concurrently without picking up the same pending outbox rows.
+				if err := tx.
+					Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
+					Where("status = ?", "pending").
+					Order("create_time ASC").
+					Limit(50).
+					Find(&messages).Error; err != nil {
+					return err
 				}
+				if len(messages) == 0 {
+					return nil
+				}
+
+				for _, msg := range messages {
+					pubCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					err := tmq.PublishVideo(pubCtx, msg.VideoID, msg.AuthorID, msg.CreateTime)
+					cancel()
+
+					if err == nil {
+						if err := tx.Model(&video.OutboxMsg{}).
+							Where("id = ?", msg.ID).
+							Update("status", "sent").Error; err != nil {
+							log.Printf("更新 outbox 状态失败: id=%d, err=%v", msg.ID, err)
+							continue
+						}
+						processed++
+					} else {
+						log.Printf("投递MQ或等待Confirm失败: VideoID=%d, err=%v", msg.VideoID, err)
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				log.Printf("Outbox poller 事务失败: %v", err)
+			}
+			if processed == 0 {
+				time.Sleep(1 * time.Second)
 			}
 		}
 	}()
 }
 
-func StartConsumer(tmq *rabbitmq.TimelineMQ, queueName string, redisClient *rediscache.Client, rmq *rabbitmq.RabbitMQ) {
+func StartConsumer(tmq *rabbitmq.TimelineMQ, queueName string, redisClient *rediscache.Client, rmq *rabbitmq.RabbitMQ, fanout *feed.FanoutService) {
 	if tmq == nil || rmq == nil || rmq.Conn == nil {
 		log.Printf("Timeline consumer disabled: rabbitmq is not initialized")
 		return
@@ -88,7 +112,7 @@ func StartConsumer(tmq *rabbitmq.TimelineMQ, queueName string, redisClient *redi
 					continue
 				}
 
-				ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				timelineKey := redisClient.Key("feed:global_timeline")
 				err = redisClient.ZAdd(ctx, timelineKey, oredis.Z{
 					Score:  float64(event.CreateTime),
@@ -104,6 +128,13 @@ func StartConsumer(tmq *rabbitmq.TimelineMQ, queueName string, redisClient *redi
 
 				if err := redisClient.ZRemRangeByRank(ctx, timelineKey, 0, -1001); err != nil {
 					log.Printf("Timeline consumer: ZRem失败: %v", err)
+				}
+
+				// Execute Push-Pull Hybrid fanout (author Outbox + normal author Inbox push).
+				if fanout != nil && event.AuthorID > 0 {
+					if _, _, err := fanout.FanoutOnPublish(ctx, event.AuthorID, event.VideoID, event.CreateTime); err != nil {
+						log.Printf("Timeline consumer: 推拉扩散失败(author=%d, video=%d): %v", event.AuthorID, event.VideoID, err)
+					}
 				}
 
 				msg.Ack(false)
