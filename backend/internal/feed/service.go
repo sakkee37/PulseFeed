@@ -18,12 +18,14 @@ import (
 )
 
 type FeedService struct {
-	repo         *FeedRepository
-	likeRepo     *video.LikeRepository
-	rediscache   *rediscache.Client
-	localcache   *cache.Cache
-	cacheTTL     time.Duration
-	requestGroup singleflight.Group
+	repo          *FeedRepository
+	likeRepo      *video.LikeRepository
+	socialRepo    FollowingProvider
+	rediscache    *rediscache.Client
+	localcache    *cache.Cache
+	cacheTTL      time.Duration
+	bigVThreshold int64
+	requestGroup  singleflight.Group
 }
 
 type CachedFeedData struct {
@@ -31,7 +33,19 @@ type CachedFeedData struct {
 }
 
 func NewFeedService(repo *FeedRepository, likeRepo *video.LikeRepository, rediscache *rediscache.Client) *FeedService {
-	return &FeedService{repo: repo, likeRepo: likeRepo, rediscache: rediscache, localcache: cache.New(3*time.Second, 5*time.Second), cacheTTL: 24 * time.Hour}
+	return &FeedService{
+		repo:          repo,
+		likeRepo:      likeRepo,
+		rediscache:    rediscache,
+		localcache:    cache.New(3*time.Second, 5*time.Second),
+		cacheTTL:      24 * time.Hour,
+		bigVThreshold: DefaultBigVPromoteThreshold,
+	}
+}
+
+func (f *FeedService) WithFollowingProvider(provider FollowingProvider) *FeedService {
+	f.socialRepo = provider
+	return f
 }
 
 func (f *FeedService) GetVideoByIDs(ctx context.Context, videoIDs []uint) ([]*video.Video, error) {
@@ -127,7 +141,7 @@ func (f *FeedService) GetVideoByIDs(ctx context.Context, videoIDs []uint) ([]*vi
 						setCtx, setCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 						defer setCancel()
 
-						f.rediscache.SetBytes(setCtx, k, b, time.Hour)
+						f.rediscache.SetBytes(setCtx, k, b, rediscache.JitterTTL(time.Hour, 0.1))
 					}(cachekey, b)
 				}
 				return videoList[0], err
@@ -384,8 +398,14 @@ func (f *FeedService) ListLikesCount(ctx context.Context, limit int, cursor *Lik
 	return resp, nil
 }
 
-// 按照关注列表查询视频
+// 按照关注列表查询视频（优先推拉结合 Inbox + 大V Outbox K路堆归并，冷尾或降级无缝回源 MySQL）
 func (f *FeedService) ListByFollowing(ctx context.Context, limit int, latestBefore time.Time, viewerAccountID uint) (ListByFollowingResponse, error) {
+	if viewerAccountID > 0 && f.rediscache != nil && f.socialRepo != nil {
+		if resp, ok := f.listByFollowingHybrid(ctx, limit, latestBefore, viewerAccountID); ok {
+			return resp, nil
+		}
+	}
+
 	doListByFollowingFromDB := func() (ListByFollowingResponse, error) {
 		videos, err := f.repo.ListByFollowing(ctx, limit, viewerAccountID, latestBefore)
 		if err != nil {
@@ -442,7 +462,7 @@ func (f *FeedService) ListByFollowing(ctx context.Context, limit int, latestBefo
 						return ListByFollowingResponse{}, err
 					}
 					if b, err := json.Marshal(resp); err == nil {
-						_ = f.rediscache.SetBytes(cacheCtx, cacheKey, b, f.cacheTTL)
+						_ = f.rediscache.SetBytes(cacheCtx, cacheKey, b, rediscache.JitterTTL(f.cacheTTL, 0.1))
 					}
 					return resp, nil
 				}
@@ -468,10 +488,80 @@ func (f *FeedService) ListByFollowing(ctx context.Context, limit int, latestBefo
 		if b, err := json.Marshal(resp); err == nil {
 			cacheCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 			defer cancel()
-			_ = f.rediscache.SetBytes(cacheCtx, cacheKey, b, f.cacheTTL)
+			_ = f.rediscache.SetBytes(cacheCtx, cacheKey, b, rediscache.JitterTTL(f.cacheTTL, 0.1))
 		}
 	}
 	return resp, nil
+}
+
+// listByFollowingHybrid executes the Push-Pull Hybrid read path:
+// 1) Identify followed Big-Vs via a single GROUP BY follower count query.
+// 2) Pull user's Inbox (all normal authors) + K Big-V Outboxes in 1 Redis Pipeline RTT.
+// 3) K-way max-heap merge with video_id deduplication and limit+1 lookahead.
+// 4) Hydrate video entities via L1/L2/L3 GetVideoByIDs.
+func (f *FeedService) listByFollowingHybrid(ctx context.Context, limit int, latestBefore time.Time, viewerAccountID uint) (ListByFollowingResponse, bool) {
+	followingIDs, err := f.socialRepo.GetFollowingIDs(ctx, viewerAccountID, 500)
+	if err != nil {
+		return ListByFollowingResponse{}, false
+	}
+	if len(followingIDs) == 0 {
+		return ListByFollowingResponse{VideoList: []FeedVideoItem{}, NextTime: 0, HasMore: false}, true
+	}
+
+	followerCounts, err := f.socialRepo.BatchCountFollowers(ctx, followingIDs)
+	if err != nil {
+		return ListByFollowingResponse{}, false
+	}
+
+	threshold := f.bigVThreshold
+	if threshold <= 0 {
+		threshold = DefaultBigVPromoteThreshold
+	}
+	bigVIDs := make([]uint, 0)
+	for _, authorID := range followingIDs {
+		if followerCounts[authorID] >= threshold {
+			bigVIDs = append(bigVIDs, authorID)
+		}
+	}
+
+	var maxScoreMs int64
+	if !latestBefore.IsZero() {
+		maxScoreMs = latestBefore.UnixMilli()
+	}
+
+	opCtx, cancel := context.WithTimeout(ctx, 80*time.Millisecond)
+	defer cancel()
+
+	entries, hasMore, _, err := FetchHybridFollowingEntries(opCtx, f.rediscache, viewerAccountID, bigVIDs, maxScoreMs, limit)
+	if err != nil || len(entries) == 0 {
+		// Cold user or cold tail beyond Redis inbox/outbox window -> fall back to MySQL.
+		return ListByFollowingResponse{}, false
+	}
+
+	videoIDs := make([]uint, 0, len(entries))
+	for _, e := range entries {
+		videoIDs = append(videoIDs, e.VideoID)
+	}
+
+	baseVideos, err := f.GetVideoByIDs(ctx, videoIDs)
+	if err != nil || len(baseVideos) == 0 {
+		return ListByFollowingResponse{}, false
+	}
+
+	items, err := f.buildFeedVideos(ctx, baseVideos, viewerAccountID)
+	if err != nil {
+		return ListByFollowingResponse{}, false
+	}
+
+	var nextTime int64
+	if len(baseVideos) > 0 {
+		nextTime = baseVideos[len(baseVideos)-1].CreateTime.Unix()
+	}
+	return ListByFollowingResponse{
+		VideoList: items,
+		NextTime:  nextTime,
+		HasMore:   hasMore,
+	}, true
 }
 
 func (f *FeedService) ListByPopularity(ctx context.Context, limit int, reqAsOf int64, offset int, viewerAccountID uint, latestPopularity int64, latestBefore time.Time, latestIDBefore uint) (ListByPopularityResponse, error) {

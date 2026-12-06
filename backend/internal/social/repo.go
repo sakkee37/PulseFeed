@@ -107,3 +107,60 @@ func (r *SocialRepository) CountVloggers(ctx context.Context, followerID uint) (
 	}
 	return count, nil
 }
+
+// GetFollowerIDs returns follower account IDs for a given author (used by push fanout).
+func (r *SocialRepository) GetFollowerIDs(ctx context.Context, vloggerID uint, limit int) ([]uint, error) {
+	if vloggerID == 0 {
+		return nil, nil
+	}
+	q := r.db.WithContext(ctx).Model(&Social{}).Where("vlogger_id = ?", vloggerID)
+	if limit > 0 {
+		q = q.Limit(limit)
+	}
+	var ids []uint
+	if err := q.Pluck("follower_id", &ids).Error; err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+// GetFollowingIDs returns followed author IDs for a given viewer (used by hybrid following feed).
+func (r *SocialRepository) GetFollowingIDs(ctx context.Context, followerID uint, limit int) ([]uint, error) {
+	if followerID == 0 {
+		return nil, nil
+	}
+	q := r.db.WithContext(ctx).Model(&Social{}).Where("follower_id = ?", followerID)
+	if limit > 0 {
+		q = q.Limit(limit)
+	}
+	var ids []uint
+	if err := q.Pluck("vlogger_id", &ids).Error; err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+// BatchCountFollowers returns follower counts for a batch of author IDs in a single GROUP BY query.
+func (r *SocialRepository) BatchCountFollowers(ctx context.Context, vloggerIDs []uint) (map[uint]int64, error) {
+	counts := make(map[uint]int64, len(vloggerIDs))
+	if len(vloggerIDs) == 0 {
+		return counts, nil
+	}
+	type row struct {
+		VloggerID uint
+		Cnt       int64
+	}
+	var rows []row
+	if err := r.db.WithContext(ctx).
+		Model(&Social{}).
+		Select("vlogger_id, COUNT(*) AS cnt").
+		Where("vlogger_id IN ?", vloggerIDs).
+		Group("vlogger_id").
+		Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, rw := range rows {
+		counts[rw.VloggerID] = rw.Cnt
+	}
+	return counts, nil
+}

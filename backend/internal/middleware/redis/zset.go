@@ -79,3 +79,41 @@ func (c *Client) ZRevRangeByScore(ctx context.Context, key string, max, min stri
 		Count:  count,
 	}).Result()
 }
+
+func (c *Client) ZRevRangeByScoreWithScores(ctx context.Context, key string, max, min string, offset, count int64) ([]redis.Z, error) {
+	if c == nil || c.rdb == nil {
+		return nil, nil
+	}
+	return c.rdb.ZRevRangeByScoreWithScores(ctx, key, &redis.ZRangeBy{
+		Max:    max,
+		Min:    min,
+		Offset: offset,
+		Count:  count,
+	}).Result()
+}
+
+// ZAddTrimAndExpire atomically pipelines ZAdd, trims the ZSet to keep the newest maxLen
+// items, and refreshes TTL in a single network round-trip.
+func (c *Client) ZAddTrimAndExpire(ctx context.Context, key string, member redis.Z, maxLen int64, ttl time.Duration) error {
+	if c == nil || c.rdb == nil {
+		return nil
+	}
+	pipe := c.rdb.Pipeline()
+	pipe.ZAdd(ctx, key, member)
+	if maxLen > 0 {
+		pipe.ZRemRangeByRank(ctx, key, 0, -(maxLen + 1))
+	}
+	if ttl > 0 {
+		pipe.Expire(ctx, key, ttl)
+	}
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+// Pipeline returns a go-redis Pipeliner for batching multi-key operations (e.g. fanout / sharded counters).
+func (c *Client) Pipeline() redis.Pipeliner {
+	if c == nil || c.rdb == nil {
+		return nil
+	}
+	return c.rdb.Pipeline()
+}
