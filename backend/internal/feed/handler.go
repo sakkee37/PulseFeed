@@ -33,7 +33,7 @@ func (f *FeedHandler) ListLatest(c *gin.Context) {
 	if err != nil {
 		viewerAccountID = 0
 	}
-	feedItems, err := f.service.ListLatest(c.Request.Context(), req.Limit, latestTime, viewerAccountID)
+	feedItems, err := f.service.ListLatest(c.Request.Context(), req.Limit, latestTime, req.LatestID, viewerAccountID)
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return

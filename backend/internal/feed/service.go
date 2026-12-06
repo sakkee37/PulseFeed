@@ -7,6 +7,7 @@ import (
 	"feedsystem_video_go/internal/video"
 	"fmt"
 	"log"
+	"sort"
 	"strconv"
 	"sync"
 	"time"
@@ -145,17 +146,17 @@ func (f *FeedService) GetVideoByIDs(ctx context.Context, videoIDs []uint) ([]*vi
 	return buildOrderedResult(videoIDs, videoMap), nil
 }
 
-// 查询最新视频 (冷热分离 + 游标分页)
-func (f *FeedService) ListLatest(ctx context.Context, limit int, latestBefore time.Time, viewerAccountID uint) (ListLatestResponse, error) {
+// 查询最新视频 (冷热分离 + (create_time, id) 复合游标 + limit+1 精准分页)
+func (f *FeedService) ListLatest(ctx context.Context, limit int, latestBefore time.Time, latestID uint, viewerAccountID uint) (ListLatestResponse, error) {
 	if f.rediscache == nil {
-		return f.listLatestFromDB(ctx, limit, latestBefore, viewerAccountID)
+		return f.listLatestFromDB(ctx, limit, latestBefore, latestID, viewerAccountID)
 	}
 
 	// 获取 ZSET 中最老的一条数据
 	zsetTail, err := f.rediscache.ZRangeWithScores(ctx, f.rediscache.Key("feed:global_timeline"), 0, 0)
 
 	if err != nil {
-		return f.listLatestFromDB(ctx, limit, latestBefore, viewerAccountID)
+		return f.listLatestFromDB(ctx, limit, latestBefore, latestID, viewerAccountID)
 	}
 
 	isZsetEmpty := len(zsetTail) == 0
@@ -166,7 +167,7 @@ func (f *FeedService) ListLatest(ctx context.Context, limit int, latestBefore ti
 
 		v, err, _ := f.requestGroup.Do(sfKey, func() (interface{}, error) {
 			// 无视游标，直接去 MySQL 捞最新的 1000 条
-			dbVideos, err := f.repo.ListLatest(ctx, 1000, time.Time{})
+			dbVideos, err := f.repo.ListLatest(ctx, 1000, time.Time{}, 0)
 			if err != nil {
 				return nil, err
 			}
@@ -196,7 +197,7 @@ func (f *FeedService) ListLatest(ctx context.Context, limit int, latestBefore ti
 		}
 
 		// 让所有被阻塞的请求重新查一遍
-		return f.ListLatest(ctx, limit, latestBefore, viewerAccountID)
+		return f.ListLatest(ctx, limit, latestBefore, latestID, viewerAccountID)
 	}
 
 	watermark := int64(zsetTail[0].Score)
@@ -205,15 +206,15 @@ func (f *FeedService) ListLatest(ctx context.Context, limit int, latestBefore ti
 		reqTime = latestBefore.UnixMilli()
 	}
 
+	// Fetch limit+1 items across hot/cold paths so HasMore is exact without an extra empty page.
+	targetCount := limit + 1
 	var baseVideos []*video.Video
 
 	if reqTime <= watermark {
-		//冷数据降级查库
-
-		// 针对个别用户的防并发（此时可以用时间戳做锁，因为冷尾流量极小）
-		sfKey := f.rediscache.Key("sf:cold:listLatest:%d:%d", limit, reqTime)
+		// 冷数据降级查库
+		sfKey := f.rediscache.Key("sf:cold:listLatest:%d:%d:%d", targetCount, reqTime, latestID)
 		v, err, _ := f.requestGroup.Do(sfKey, func() (interface{}, error) {
-			return f.repo.ListLatest(ctx, limit, latestBefore)
+			return f.repo.ListLatest(ctx, targetCount, latestBefore, latestID)
 		})
 		if err != nil {
 			return ListLatestResponse{}, err
@@ -222,13 +223,20 @@ func (f *FeedService) ListLatest(ctx context.Context, limit int, latestBefore ti
 		// 不回写 ZSET，防止冷数据污染热点时间线
 
 	} else {
-		// 热数据直接查redis
+		// 热数据直接查 Redis
 		maxScore := "+inf"
+		fetchCount := int64(targetCount)
 		if !latestBefore.IsZero() {
-			maxScore = fmt.Sprintf("%d", reqTime-1) // 防重复
+			if latestID > 0 {
+				// Composite cursor: include same-millisecond items and tie-break by ID.
+				maxScore = fmt.Sprintf("%d", reqTime)
+				fetchCount = int64(targetCount + 10)
+			} else {
+				maxScore = fmt.Sprintf("%d", reqTime-1)
+			}
 		}
 
-		videoIDsStr, err := f.rediscache.ZRevRangeByScore(ctx, f.rediscache.Key("feed:global_timeline"), maxScore, "-inf", 0, int64(limit))
+		videoIDsStr, err := f.rediscache.ZRevRangeByScore(ctx, f.rediscache.Key("feed:global_timeline"), maxScore, "-inf", 0, fetchCount)
 		if err != nil {
 			return ListLatestResponse{}, err
 		}
@@ -241,26 +249,53 @@ func (f *FeedService) ListLatest(ctx context.Context, limit int, latestBefore ti
 		}
 
 		if len(videoIDs) > 0 {
-			baseVideos, err = f.GetVideoByIDs(ctx, videoIDs)
+			fetched, err := f.GetVideoByIDs(ctx, videoIDs)
 			if err != nil {
 				return ListLatestResponse{}, err
 			}
+			if !latestBefore.IsZero() && latestID > 0 {
+				// Deterministic ordering & strict composite cursor filtering for same-ms publishes.
+				sort.Slice(fetched, func(i, j int) bool {
+					ti, tj := fetched[i].CreateTime.UnixMilli(), fetched[j].CreateTime.UnixMilli()
+					if ti != tj {
+						return ti > tj
+					}
+					return fetched[i].ID > fetched[j].ID
+				})
+				filtered := make([]*video.Video, 0, len(fetched))
+				for _, v := range fetched {
+					vt := v.CreateTime.UnixMilli()
+					if vt < reqTime || (vt == reqTime && v.ID < latestID) {
+						filtered = append(filtered, v)
+					}
+				}
+				baseVideos = filtered
+			} else {
+				baseVideos = fetched
+			}
+			if len(baseVideos) > targetCount {
+				baseVideos = baseVideos[:targetCount]
+			}
 		}
 
-		// 刚好击穿了冷热边界
-		if len(baseVideos) < limit {
-			remainLimit := limit - len(baseVideos) // 计算还差几个
+		// 刚好击穿了冷热边界，用复合游标从冷库无缝拼接剩余条数（包含探路的 +1 条）
+		if len(baseVideos) < targetCount {
+			remainLimit := targetCount - len(baseVideos)
 
 			var coldCursor time.Time
+			var coldCursorID uint
 			if len(baseVideos) > 0 {
-				coldCursor = baseVideos[len(baseVideos)-1].CreateTime
+				last := baseVideos[len(baseVideos)-1]
+				coldCursor = last.CreateTime
+				coldCursorID = last.ID
 			} else {
 				coldCursor = latestBefore
+				coldCursorID = latestID
 			}
 
-			sfKey := f.rediscache.Key("sf:stitch:listLatest:%d:%d", remainLimit, coldCursor.UnixMilli())
+			sfKey := f.rediscache.Key("sf:stitch:listLatest:%d:%d:%d", remainLimit, coldCursor.UnixMilli(), coldCursorID)
 			v, err, _ := f.requestGroup.Do(sfKey, func() (interface{}, error) {
-				return f.repo.ListLatest(ctx, remainLimit, coldCursor)
+				return f.repo.ListLatest(ctx, remainLimit, coldCursor, coldCursorID)
 			})
 
 			if err == nil {
@@ -270,12 +305,18 @@ func (f *FeedService) ListLatest(ctx context.Context, limit int, latestBefore ti
 		}
 	}
 
-	var nextTime int64
-	if len(baseVideos) > 0 {
-		// 将本页最后一条视频的时间作为下一次请求的游标
-		nextTime = baseVideos[len(baseVideos)-1].CreateTime.UnixMilli()
+	hasMore := len(baseVideos) > limit
+	if hasMore {
+		baseVideos = baseVideos[:limit]
 	}
-	hasMore := len(baseVideos) == limit
+
+	var nextTime int64
+	var nextID uint
+	if len(baseVideos) > 0 {
+		last := baseVideos[len(baseVideos)-1]
+		nextTime = last.CreateTime.UnixMilli()
+		nextID = last.ID
+	}
 
 	feedVideos, err := f.buildFeedVideos(ctx, baseVideos, viewerAccountID)
 	if err != nil {
@@ -285,27 +326,36 @@ func (f *FeedService) ListLatest(ctx context.Context, limit int, latestBefore ti
 	return ListLatestResponse{
 		VideoList: feedVideos,
 		NextTime:  nextTime,
+		NextID:    nextID,
 		HasMore:   hasMore,
 	}, nil
 }
 
-func (f *FeedService) listLatestFromDB(ctx context.Context, limit int, latestBefore time.Time, viewerAccountID uint) (ListLatestResponse, error) {
-	videos, err := f.repo.ListLatest(ctx, limit, latestBefore)
+func (f *FeedService) listLatestFromDB(ctx context.Context, limit int, latestBefore time.Time, latestID uint, viewerAccountID uint) (ListLatestResponse, error) {
+	videos, err := f.repo.ListLatest(ctx, limit+1, latestBefore, latestID)
 	if err != nil {
 		return ListLatestResponse{}, err
+	}
+	hasMore := len(videos) > limit
+	if hasMore {
+		videos = videos[:limit]
 	}
 	feedVideos, err := f.buildFeedVideos(ctx, videos, viewerAccountID)
 	if err != nil {
 		return ListLatestResponse{}, err
 	}
 	var nextTime int64
+	var nextID uint
 	if len(videos) > 0 {
-		nextTime = videos[len(videos)-1].CreateTime.UnixMilli()
+		last := videos[len(videos)-1]
+		nextTime = last.CreateTime.UnixMilli()
+		nextID = last.ID
 	}
 	return ListLatestResponse{
 		VideoList: feedVideos,
 		NextTime:  nextTime,
-		HasMore:   len(videos) == limit,
+		NextID:    nextID,
+		HasMore:   hasMore,
 	}, nil
 }
 
@@ -432,24 +482,24 @@ func (f *FeedService) ListByPopularity(ctx context.Context, limit int, reqAsOf i
 			asOf = time.Unix(reqAsOf, 0).UTC().Truncate(time.Minute)
 		}
 
-		const win = 60
-		keys := make([]string, 0, win)
-		for i := 0; i < win; i++ {
-			keys = append(keys, f.rediscache.Key("hot:video:1m:%s", asOf.Add(-time.Duration(i)*time.Minute).Format("200601021504")))
-		}
-
 		dest := f.rediscache.Key("hot:video:merge:1m:%s", asOf.Format("200601021504")) // 快照key：同一个as_of页内复用
 		opCtx, cancel := context.WithTimeout(ctx, 80*time.Millisecond)
 		defer cancel()
 
 		exists, _ := f.rediscache.Exists(opCtx, dest)
 		if !exists {
-			_ = f.rediscache.ZUnionStore(opCtx, dest, keys, "SUM")
-			_ = f.rediscache.Expire(opCtx, dest, 2*time.Minute) // 给翻页留时间
+			sfKey := "sf:hot:merge:" + asOf.Format("200601021504")
+			_, _, _ = f.requestGroup.Do(sfKey, func() (interface{}, error) {
+				if ok, _ := f.rediscache.Exists(opCtx, dest); ok {
+					return nil, nil
+				}
+				return video.BuildPopularitySnapshot(opCtx, f.rediscache, asOf)
+			})
 		}
 
+		// Fetch limit+1 members to accurately determine HasMore without an extra empty page.
 		start := int64(offset)
-		stop := start + int64(limit) - 1
+		stop := start + int64(limit)
 		members, err := f.rediscache.ZRevRange(opCtx, dest, start, stop)
 		if err == nil && len(members) == 0 {
 			if offset > 0 {
@@ -462,6 +512,10 @@ func (f *FeedService) ListByPopularity(ctx context.Context, limit int, reqAsOf i
 			}
 		}
 		if err == nil && len(members) > 0 {
+			hasMore := len(members) > limit
+			if hasMore {
+				members = members[:limit]
+			}
 			ids := make([]uint, 0, len(members))
 			for _, m := range members {
 				u, err := strconv.ParseUint(m, 10, 64)
@@ -490,7 +544,7 @@ func (f *FeedService) ListByPopularity(ctx context.Context, limit int, reqAsOf i
 					VideoList:  items,
 					AsOf:       asOf.Unix(),
 					NextOffset: offset + len(items),
-					HasMore:    len(items) == limit,
+					HasMore:    hasMore,
 				}
 				if len(ordered) > 0 {
 					last := ordered[len(ordered)-1]
