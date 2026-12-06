@@ -93,3 +93,35 @@ func (w *PopularityWorker) process(ctx context.Context, body []byte) error {
 	video.UpdatePopularityCache(ctx, w.cache, evt.VideoID, evt.Change)
 	return nil
 }
+
+// RunPopularityPreAggregator periodically pre-builds the 60-bucket hotlist snapshot
+// in the background so online read requests avoid ZUnionStore thundering herds at minute boundaries.
+func RunPopularityPreAggregator(ctx context.Context, cache *rediscache.Client, interval time.Duration) {
+	if cache == nil {
+		return
+	}
+	if interval <= 0 {
+		interval = 20 * time.Second
+	}
+
+	build := func() {
+		opCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		defer cancel()
+		if _, err := video.BuildPopularitySnapshot(opCtx, cache, time.Now().UTC()); err != nil {
+			log.Printf("popularity pre-aggregator: build snapshot failed: %v", err)
+		}
+	}
+
+	build()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			build()
+		}
+	}
+}

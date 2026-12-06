@@ -27,3 +27,23 @@ func UpdatePopularityCache(ctx context.Context, cache *rediscache.Client, id uin
 	_ = cache.ZincrBy(opCtx, windowKey, member, float64(change))
 	_ = cache.Expire(opCtx, windowKey, 2*time.Hour)
 }
+
+// BuildPopularitySnapshot aggregates the trailing 60 one-minute hot buckets
+// into a frozen per-minute snapshot key with a 2-minute TTL for stable pagination.
+func BuildPopularitySnapshot(ctx context.Context, cache *rediscache.Client, asOf time.Time) (string, error) {
+	if cache == nil {
+		return "", nil
+	}
+	asOf = asOf.UTC().Truncate(time.Minute)
+	const win = 60
+	keys := make([]string, 0, win)
+	for i := 0; i < win; i++ {
+		keys = append(keys, cache.Key("hot:video:1m:%s", asOf.Add(-time.Duration(i)*time.Minute).Format("200601021504")))
+	}
+	dest := cache.Key("hot:video:merge:1m:%s", asOf.Format("200601021504"))
+	if err := cache.ZUnionStore(ctx, dest, keys, "SUM"); err != nil {
+		return dest, err
+	}
+	_ = cache.Expire(ctx, dest, 2*time.Minute)
+	return dest, nil
+}
