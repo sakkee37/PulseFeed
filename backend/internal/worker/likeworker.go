@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"feedsystem_video_go/internal/middleware/rabbitmq"
+	rediscache "feedsystem_video_go/internal/middleware/redis"
 	"feedsystem_video_go/internal/video"
 	"log"
 	"time"
@@ -16,11 +17,12 @@ type LikeWorker struct {
 	ch     *amqp.Channel
 	likes  *video.LikeRepository
 	videos *video.VideoRepository
+	cache  *rediscache.Client
 	queue  string
 }
 
-func NewLikeWorker(ch *amqp.Channel, likes *video.LikeRepository, videos *video.VideoRepository, queue string) *LikeWorker {
-	return &LikeWorker{ch: ch, likes: likes, videos: videos, queue: queue}
+func NewLikeWorker(ch *amqp.Channel, likes *video.LikeRepository, videos *video.VideoRepository, cache *rediscache.Client, queue string) *LikeWorker {
+	return &LikeWorker{ch: ch, likes: likes, videos: videos, cache: cache, queue: queue}
 }
 
 func (w *LikeWorker) Run(ctx context.Context) error {
@@ -103,15 +105,7 @@ func (w *LikeWorker) process(ctx context.Context, body []byte) error {
 }
 
 func (w *LikeWorker) applyLike(ctx context.Context, userID, videoID uint) error {
-	ok, err := w.videos.IsExist(ctx, videoID)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return nil
-	}
-
-	created, err := w.likes.LikeIgnoreDuplicate(ctx, &video.Like{
+	created, err := w.likes.ApplyLikeTx(ctx, &video.Like{
 		VideoID:   videoID,
 		AccountID: userID,
 		CreatedAt: time.Now(),
@@ -123,22 +117,13 @@ func (w *LikeWorker) applyLike(ctx context.Context, userID, videoID uint) error 
 		return nil
 	}
 
-	if err := w.videos.ChangeLikesCount(ctx, videoID, 1); err != nil {
-		return err
-	}
-	return w.videos.ChangePopularity(ctx, videoID, 1)
+	// Update popularity bucket and invalidate entity cache strictly after DB commit.
+	video.UpdatePopularityCache(ctx, w.cache, videoID, 1)
+	return nil
 }
 
 func (w *LikeWorker) applyUnlike(ctx context.Context, userID, videoID uint) error {
-	ok, err := w.videos.IsExist(ctx, videoID)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return nil
-	}
-
-	deleted, err := w.likes.DeleteByVideoAndAccount(ctx, videoID, userID)
+	deleted, err := w.likes.ApplyUnlikeTx(ctx, videoID, userID)
 	if err != nil {
 		return err
 	}
@@ -146,8 +131,7 @@ func (w *LikeWorker) applyUnlike(ctx context.Context, userID, videoID uint) erro
 		return nil
 	}
 
-	if err := w.videos.ChangeLikesCount(ctx, videoID, -1); err != nil {
-		return err
-	}
-	return w.videos.ChangePopularity(ctx, videoID, -1)
+	// Update popularity bucket and invalidate entity cache strictly after DB commit.
+	video.UpdatePopularityCache(ctx, w.cache, videoID, -1)
+	return nil
 }

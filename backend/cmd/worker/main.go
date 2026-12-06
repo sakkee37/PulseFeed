@@ -190,7 +190,7 @@ func main() {
 		return worker.NewSocialWorker(ch, socialRepo, socialQueue).Run(ctx)
 	})
 	go runWorkerWithRetry(ctx, "LikeWorker", conn, func(ch *amqp.Channel) error {
-		return worker.NewLikeWorker(ch, likeRepo, videoRepo, likeQueue).Run(ctx)
+		return worker.NewLikeWorker(ch, likeRepo, videoRepo, cache, likeQueue).Run(ctx)
 	})
 	go runWorkerWithRetry(ctx, "CommentWorker", conn, func(ch *amqp.Channel) error {
 		return worker.NewCommentWorker(ch, commentRepo, videoRepo, commentQueue).Run(ctx)
@@ -199,6 +199,7 @@ func main() {
 		go runWorkerWithRetry(ctx, "PopularityWorker", conn, func(ch *amqp.Channel) error {
 			return worker.NewPopularityWorker(ch, cache, popularityQueue).Run(ctx)
 		})
+		go worker.RunPopularityPreAggregator(ctx, cache, 20*time.Second)
 	}
 
 	// 等待退出信号
