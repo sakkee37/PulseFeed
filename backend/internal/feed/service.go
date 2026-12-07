@@ -494,35 +494,112 @@ func (f *FeedService) ListByFollowing(ctx context.Context, limit int, latestBefo
 	return resp, nil
 }
 
+type followingMetaCache struct {
+	HasFollowing bool   `json:"has_following"`
+	BigVIDs      []uint `json:"big_v_ids"`
+}
+
+func (f *FeedService) getFollowingMeta(ctx context.Context, viewerAccountID uint) (followingMetaCache, error) {
+	cacheKey := f.rediscache.Key("feed:following:meta:%d", viewerAccountID)
+
+	// L1: in-process cache (5s)
+	if f.localcache != nil {
+		if v, ok := f.localcache.Get(cacheKey); ok {
+			if meta, ok := v.(followingMetaCache); ok {
+				return meta, nil
+			}
+		}
+	}
+
+	// L2: Redis cache (60s ± 10% jitter)
+	if f.rediscache != nil {
+		opCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		b, err := f.rediscache.GetBytes(opCtx, cacheKey)
+		cancel()
+		if err == nil && len(b) > 0 {
+			var meta followingMetaCache
+			if json.Unmarshal(b, &meta) == nil {
+				if f.localcache != nil {
+					f.localcache.Set(cacheKey, meta, 5*time.Second)
+				}
+				return meta, nil
+			}
+		}
+	}
+
+	// L3: MySQL behind singleflight to coalesce concurrent cache-miss refreshes
+	val, err, _ := f.requestGroup.Do(cacheKey, func() (any, error) {
+		if f.rediscache != nil {
+			opCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+			b, err := f.rediscache.GetBytes(opCtx, cacheKey)
+			cancel()
+			if err == nil && len(b) > 0 {
+				var meta followingMetaCache
+				if json.Unmarshal(b, &meta) == nil {
+					if f.localcache != nil {
+						f.localcache.Set(cacheKey, meta, 5*time.Second)
+					}
+					return meta, nil
+				}
+			}
+		}
+
+		followingIDs, err := f.socialRepo.GetFollowingIDs(ctx, viewerAccountID, 500)
+		if err != nil {
+			return followingMetaCache{}, err
+		}
+		meta := followingMetaCache{
+			HasFollowing: len(followingIDs) > 0,
+			BigVIDs:      []uint{},
+		}
+		if len(followingIDs) > 0 {
+			followerCounts, err := f.socialRepo.BatchCountFollowers(ctx, followingIDs)
+			if err != nil {
+				return followingMetaCache{}, err
+			}
+			threshold := f.bigVThreshold
+			if threshold <= 0 {
+				threshold = DefaultBigVPromoteThreshold
+			}
+			for _, authorID := range followingIDs {
+				if followerCounts[authorID] >= threshold {
+					meta.BigVIDs = append(meta.BigVIDs, authorID)
+				}
+			}
+		}
+
+		if f.localcache != nil {
+			f.localcache.Set(cacheKey, meta, 5*time.Second)
+		}
+		if f.rediscache != nil {
+			if b, err := json.Marshal(meta); err == nil {
+				opCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+				_ = f.rediscache.SetBytes(opCtx, cacheKey, b, rediscache.JitterTTL(60*time.Second, 0.1))
+				cancel()
+			}
+		}
+		return meta, nil
+	})
+	if err != nil {
+		return followingMetaCache{}, err
+	}
+	return val.(followingMetaCache), nil
+}
+
 // listByFollowingHybrid executes the Push-Pull Hybrid read path:
-// 1) Identify followed Big-Vs via a single GROUP BY follower count query.
+// 1) Resolve followed Big-Vs via L1/L2/singleflight-cached social metadata (0 MySQL on cache hit).
 // 2) Pull user's Inbox (all normal authors) + K Big-V Outboxes in 1 Redis Pipeline RTT.
 // 3) K-way max-heap merge with video_id deduplication and limit+1 lookahead.
 // 4) Hydrate video entities via L1/L2/L3 GetVideoByIDs.
 func (f *FeedService) listByFollowingHybrid(ctx context.Context, limit int, latestBefore time.Time, viewerAccountID uint) (ListByFollowingResponse, bool) {
-	followingIDs, err := f.socialRepo.GetFollowingIDs(ctx, viewerAccountID, 500)
+	meta, err := f.getFollowingMeta(ctx, viewerAccountID)
 	if err != nil {
 		return ListByFollowingResponse{}, false
 	}
-	if len(followingIDs) == 0 {
+	if !meta.HasFollowing {
 		return ListByFollowingResponse{VideoList: []FeedVideoItem{}, NextTime: 0, HasMore: false}, true
 	}
-
-	followerCounts, err := f.socialRepo.BatchCountFollowers(ctx, followingIDs)
-	if err != nil {
-		return ListByFollowingResponse{}, false
-	}
-
-	threshold := f.bigVThreshold
-	if threshold <= 0 {
-		threshold = DefaultBigVPromoteThreshold
-	}
-	bigVIDs := make([]uint, 0)
-	for _, authorID := range followingIDs {
-		if followerCounts[authorID] >= threshold {
-			bigVIDs = append(bigVIDs, authorID)
-		}
-	}
+	bigVIDs := meta.BigVIDs
 
 	var maxScoreMs int64
 	if !latestBefore.IsZero() {

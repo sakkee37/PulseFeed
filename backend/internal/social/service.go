@@ -99,6 +99,8 @@ func (s *SocialService) invalidateFollowingFeedCache(ctx context.Context, accoun
 	if err := s.cache.DelByPattern(ctx, pattern); err != nil {
 		log.Printf("失效 Following 缓存失败: accountID=%d, err=%v", accountID, err)
 	}
+	metaKey := s.cache.Key("feed:following:meta:%d", accountID)
+	_ = s.cache.Del(ctx, metaKey)
 }
 
 func (s *SocialService) GetAllFollowers(ctx context.Context, VloggerID uint) ([]*account.Account, error) {
