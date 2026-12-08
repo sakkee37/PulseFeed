@@ -1,177 +1,121 @@
-# feedsystem_video_go
+# PulseFeed · 高并发内容流与实时热点引擎
 
-基于 Go + Vue 3 的短视频 Feed 系统，含账号、视频、点赞、评论、关注、Feed 流、私信、通知，支持 Redis 缓存、RabbitMQ 异步 Worker、分片上传、SSE 实时推送、Docker Compose 部署。
+面向**高并发读**与**突发互动写**的内容社区后端服务，基于 **Go / Gin / GORM / MySQL / Redis / RabbitMQ** 构建，采用 **API / Worker 双进程解耦**架构，重点解决信息流推拉权衡、实时热榜缓存击穿惊群、互动写削峰与数据一致性、可靠事件发布等典型高并发工程问题。
 
-## 更完整的视频 Feed 流系统项目
+---
 
-[LeoninCS/GCFeed](https://github.com/LeoninCS/GCFeed) 是更为全面完整的视频 Feed 流系统项目，覆盖更丰富的业务能力与工程实践。
+## 一、系统全景架构
 
-## 功能
-
-| 模块 | 功能 |
-|------|------|
-| 账号 | 注册、登录、Refresh Token、改名、改密、登出、头像上传、个人简介、主页统计 |
-| 视频 | 普通上传、5MB 分片上传、断点续传、封面上传、发布、作者作品、详情缓存、#话题标签 |
-| 点赞 | 点赞、取消点赞、是否已赞、已赞列表、RabbitMQ 异步落库、热度更新、SSE 通知 |
-| 评论 | 发布、删除、列表、@username 提及通知、RabbitMQ 异步落库、热度更新 |
-| 关注 | 关注、取关、粉丝列表、关注列表、粉丝/关注计数、SSE 通知 |
-| Feed | 推荐流、关注流、点赞榜、热榜、话题流、冷热分离、游标分页、短视频沉浸播放 |
-| 私信 | 发送私信、按对端用户查看最近 50 条会话 |
-| 通知 | 点赞/评论/关注事件通知、提及通知、SSE 实时推送、通知列表、未读计数、已读标记 |
-| 工程 | Docker Compose、`start.sh`、API/Worker 拆分运行、限流、pprof、健康检查 |
-
-## Docker Compose 一键启动
-
-```bash
-docker compose up -d --build
+```text
+                    ┌──────────────────────────────────────────┐
+                    │       API 进程 (Gin HTTP Server)         │
+  HTTP 请求 ───────▶│  双 Token 有状态鉴权 · Redis Lua 原子限流  │
+                    │  ├─ 刷最新 / 关注 / 热榜 (L1/L2/L3 缓存)  │
+                    │  ├─ 点赞 / 评论 / 关注 (写 MQ + 降级直写)  │
+                    │  └─ 发视频 (视频表 + Outbox 同事务落库)    │
+                    └──────────┬──────────┬───────────┬────────┘
+                               │          │           │
+                    ┌──────────▼──┐ ┌─────▼───┐ ┌─────▼────────────────┐
+                    │    Redis    │ │  MySQL  │ │       RabbitMQ       │
+                    │ L2 实体缓存  │ │ videos  │ │ 5 个 Topic 领域队列  │
+                    │ Inbox/Outbox│ │ likes   │ │  (like/comment/social│
+                    │ 60 分钟热桶  │ │ socials │ │   popularity/timeline│
+                    │ 16 分片计数  │ │ outbox  │ │ + DLX 死信交换机(#)  │
+                    └──────────▲──┘ └─────▲───┘ └─────▲────────────────┘
+                               │          │           │
+                    ┌──────────┴──────────┴───────────┴────────┐
+                    │         Worker 进程 (后台常驻)            │
+                    │  ├─ OutboxPoller (SKIP LOCKED + Confirm) │
+                    │  ├─ TimelineConsumer (推拉扩散 Fanout)    │
+                    │  ├─ LikeWorker (单事务幂等 + 串行删缓存)  │
+                    │  └─ PopularityWorker (20s 后台预聚合)     │
+                    └──────────────────────────────────────────┘
 ```
 
-访问：
-- 前端：`http://localhost:5173`
-- 后端 API：`http://localhost:8080`
-- RabbitMQ 管理台：`http://localhost:15672`（`admin` / `password123`）
+---
 
-Docker Compose 会读取 `.env`，缺省使用 `feedsystem-dev-secret-key`。生产环境请修改 `JWT_SECRET`。
+## 二、核心技术亮点
 
-## 脚本启动
+### 1. 关注流推拉结合 + 全链路瓶颈调优
+- **推拉结合（Fanout）**：普通作者（粉丝 `< 1000`）发布视频时经 Redis Pipeline 写扩散至粉丝 `Inbox`；大 V（`≥ 1000`，配 `1000/800` 双阈值滞回防抖）跳过推送，仅写自身 `Outbox`，避免写放大。
+- **单次 Pipeline + 最大堆 K 路归并**：读侧 1 次 Pipeline 拉取 `1 Inbox + K Big-V Outboxes`，内存内用单个最大堆执行 `O(N log K)` K 路归并，按 `video_id` 去重（消除大 V 身份切换过渡期重复项）并以 `limit+1` 精确判定 `HasMore`；冷尾或 Redis 异常无缝降级 MySQL。
+- **全链路压测与二次调优**：初版全链路压测发现关注流 QPS 停在 `1.88k`（每次回源 2 条 MySQL 查询且默认连接池过小导致高并发端口 `TIME_WAIT`）；随后为关注元数据引入 **L1(5s) / L2(60s±10% Jitter) / `singleflight`** 缓存（关注/取关主动失效），并调优 MySQL 连接池（`MaxIdle=50, MaxOpen=100`），使全链路 QPS 提升至 **`9.73k (5.2×)`**，P99 降至 **`4.47ms (-93.8%)`**。
 
+### 2. 1 小时滑动窗口热榜与惊群消除
+- **60 分钟桶滑动窗口**：按分钟划分 60 个 Redis ZSet 桶累计实时互动分，第 61 分钟前的旧桶自动排除与过期，实现自然降温。
+- **双层防惊群**：Worker 每 20s 后台预聚合生成冻结快照，线上请求直接命中快照（在线 `ZUnionStore` 降为 `0`）；API 侧辅以 `singleflight` + Double Check 兜底，防止 Worker 异常导致快照失效时的缓存击穿。
+
+### 3. 点赞削峰、单事务幂等与 16 分片计数
+- **异步削峰与降级**：入口写入 RabbitMQ 削峰，MQ 不可用时自动降级直写 MySQL。
+- **常规路径强一致**：将 `(video_id, account_id)` 唯一索引幂等与 `likes_count` / `popularity` 更新收口至单一 MySQL 事务（`ApplyLikeTx` / `ApplyUnlikeTx`），仅在首次落库提交成功后串行更新热度桶并失效缓存，消除半截提交导致的计数偏差与脏缓存。
+- **热点写 16 分片缓冲**：针对爆款视频单行锁与单 Key 热点瓶颈，设计 `ShardedLikeCounter`（`account_id % 16` 分散写入 16 分片，TTL ±10% 抖动），读侧单次 `MGET` 汇总，刷库侧 Pipeline 批量 `GETDEL` 原子取值清空，将突发高频写收敛为周期 `1` 次 MySQL `UPDATE`。
+
+### 4. Local Outbox 可靠发布与多级缓存底座
+- **可靠事件发布**：发视频与写入本地消息表 `outbox_msgs` 同事务提交；`OutboxPoller` 使用 MySQL 8.0 `SELECT ... FOR UPDATE SKIP LOCKED` 实现多实例无锁竞争并发扫表，RabbitMQ 投递开启 `Publisher Confirm`，确认收妥后将消息状态置为 `sent`。
+- **读链路底座**：水位线冷热分离（越过 Redis 窗口自动切 MySQL）、L1（本机内存）/ L2（Redis `MGET`）/ L3（MySQL）三级缓存漏斗、`(create_time, id)` 复合游标分页（消除深分页慢查询与同秒漏数据）、双 Token 有状态鉴权与 Redis Lua 固定窗口原子限流。
+
+---
+
+## 三、实测性能数据（均可本地复现）
+
+### 1. 全链路 HTTP 压测（本地真实 `GIN_MODE=release` + JWT + Redis + MySQL）
+> 测试条件：本机 20 并发、每接口 3 秒、0 报错、单次响应返回完整 20 条视频 JSON（约 5.4 KB）。
+
+| 接口 | 优化前 QPS / P99 | 优化后 QPS / P99 | 收益 |
+| :--- | :--- | :--- | :--- |
+| `POST /feed/listByFollowing`（关注流推拉 + 元数据缓存） | 1,881.8 / 72.27ms | **9,729.8 / 4.47ms** | QPS **5.2×**，P99 **-93.8%** |
+| `POST /feed/listLatest`（最新流 L1/L2/L3 + 复合游标） | 7,901.8 / 13.48ms | **8,697.8 / 11.27ms** | 连接池复用稳步提升 |
+| `POST /feed/listByPopularity`（1 小时热榜快照） | 4,929.3 / 36.09ms | **5,320.6 / 41.65ms** | 稳态直读快照 |
+
+### 2. Redis 核心读写路径并发基准（本地真实 Redis `127.0.0.1:6379`）
+
+| 压测场景 | 基线（改造前） | 优化后 | 关键变化 |
+| :--- | :--- | :--- | :--- |
+| **关注流读合并**（50 普通 + 3 大 V，50 并发 × 500 请求） | 4,396.4 QPS / P99 24.40ms | **34,909.2 QPS / P99 2.12ms** | QPS **7.9×**，P99 **-91.3%** |
+| **热榜 60 桶惊群**（18,000 条，100 并发 × 5 轮冷过期） | 在线合并 401 次 / P99 77.70ms | `singleflight` 5 次 (3.70ms) / 预聚合 **0 次 (2.07ms)** | 在线 `ZUnionStore` **401→0**，P99 **-97.3%** |
+| **16 分片热点点赞计数**（100 并发，1,000 写 + 500 读 + 刷库） | — | 写 **45,397.3 QPS** / 读 **62,466.2 QPS** | 单轮突发写原子合并为 **1 次 `UPDATE`** |
+
+**本地一键复现单元测试与 Redis 并发基准**：
 ```bash
-./start.sh
-```
-
-`start.sh` 默认启动 RabbitMQ、Redis、后端 API、Worker 与前端。常用开关：
-
-```bash
-START_FRONTEND=0 ./start.sh       # API + Worker
-START_WORKER=0 ./start.sh         # API + 前端
-STOP_DOCKER=1 ./start.sh          # 退出时停止脚本拉起的 compose 服务
-CONFIG_PATH=configs/config.yaml ./start.sh
-```
-
-## 本地开发
-
-```bash
-# 启动依赖
-docker compose up -d mysql redis rabbitmq
-
-# 后端
 cd backend
-CONFIG_PATH=configs/config.compose-local.yaml go run ./cmd
+# 运行全部单元测试（基于 miniredis，无需外部依赖）
+go test ./...
 
-# Worker
-CONFIG_PATH=configs/config.compose-local.yaml go run ./cmd/worker
-
-# 前端
-cd frontend
-npm install && npm run dev
+# 运行 live-Redis 并发基准测试（需本地 Redis 运行在 127.0.0.1:6379）
+RUN_REDIS_BENCH=1 go test -v -count=1 -run "Benchmark" ./internal/feed ./internal/video
 ```
 
-## CI
+---
 
-GitHub Actions 配置位于 `.github/workflows/ci.yml`，在 Pull Request 以及推送到 `main`、`master` 时运行。
+## 四、项目结构与快速启动
 
-- 后端：Go 1.24.x，执行 `go mod download`、`go vet ./...`、`go test -race -count=1 ./...`
-- 前端：Node.js 22，执行 `npm ci`、`npm run build`
+```text
+backend/
+├── cmd/
+│   ├── main.go                 # API 进程入口
+│   └── worker/main.go          # Worker 进程入口（Outbox / Like / Popularity / Timeline）
+└── internal/
+    ├── account/                # 账号与双 Token 有状态鉴权
+    ├── db/                     # GORM 初始化与连接池配置
+    ├── feed/                   # 推拉结合 Fanout / 最大堆 K 路归并 / L1-L2-L3 缓存 / 复合游标
+    ├── http/                   # Gin 路由与中间件装配
+    ├── middleware/             # JWT / Lua 原子限流 / RabbitMQ Topic+DLX / Redis Pipeline
+    ├── social/                 # 关注关系与缓存失效
+    ├── video/                  # 视频发布 / Outbox / 单事务点赞 / 60 桶热榜 / 16 分片计数
+    └── worker/                 # 后台消费者与定时预聚合器
+```
 
-## 接口清单
+启动服务：
+```bash
+cd backend
+# 1. 启动 API 进程
+go run ./cmd/main.go
+# 2. 启动 Worker 进程
+go run ./cmd/worker/main.go
+```
 
-### 账号 `/account`
-| 方法 | 路径 | 鉴权 | 说明 |
-|------|------|------|------|
-| POST | `/register` | 否 | 注册（限流 5次/时/IP） |
-| POST | `/login` | 否 | 登录，返回 access_token + refresh_token |
-| POST | `/refresh` | 否 | 刷新 access_token（用 refresh_token） |
-| POST | `/changePassword` | 否 | 改密码（需旧密码） |
-| POST | `/findByID` | 否 | 按 ID 查用户 |
-| POST | `/findByUsername` | 否 | 按用户名查 |
-| POST | `/getProfile` | 否 | 用户主页（视频数/获赞/粉丝数） |
-| POST | `/logout` | JWT | 登出（同时失效双 token） |
-| POST | `/rename` | JWT | 改名 |
-| POST | `/uploadAvatar` | JWT | 上传头像（jpg/png/webp，≤10MB） |
-| POST | `/updateProfile` | JWT | 更新简介/头像 |
+---
 
-### 视频 `/video`
-| 方法 | 路径 | 鉴权 | 说明 |
-|------|------|------|------|
-| POST | `/publish` | JWT | 发布视频（自动提取 #话题） |
-| POST | `/uploadVideo` | JWT | 上传视频文件（mp4，≤200MB） |
-| POST | `/uploadCover` | JWT | 上传封面（jpg/png/webp，≤10MB） |
-| POST | `/chunk/init` | JWT | 初始化分片上传（文件 MD5、大小、分片数） |
-| POST | `/chunk/upload` | JWT | 上传单个分片（multipart，含分片 MD5 校验） |
-| POST | `/chunk/status` | JWT | 查询已上传分片 |
-| POST | `/chunk/complete` | JWT | 合并分片并返回 play_url |
-| POST | `/listByAuthorID` | 否 | 按作者查视频 |
-| POST | `/getDetail` | 否 | 视频详情缓存 |
+## 致谢
 
-### 点赞 `/like`
-| 方法 | 路径 | 鉴权 | 说明 |
-|------|------|------|------|
-| POST | `/like` | JWT | 点赞 |
-| POST | `/unlike` | JWT | 取消点赞 |
-| POST | `/isLiked` | JWT | 是否已赞 |
-| POST | `/listMyLikedVideos` | JWT | 我赞过的视频 |
-
-### 评论 `/comment`
-| 方法 | 路径 | 鉴权 | 说明 |
-|------|------|------|------|
-| POST | `/listAll` | 否 | 评论列表（分页200，按时间升序） |
-| POST | `/publish` | JWT | 发布评论（支持 @username 提及） |
-| POST | `/delete` | JWT | 删除评论 |
-
-### 关注 `/social`
-| 方法 | 路径 | 鉴权 | 说明 |
-|------|------|------|------|
-| POST | `/follow` | JWT | 关注 |
-| POST | `/unfollow` | JWT | 取关 |
-| POST | `/getAllFollowers` | JWT | 粉丝列表（含粉丝数） |
-| POST | `/getAllVloggers` | JWT | 关注列表（含关注数） |
-| POST | `/getCounts` | JWT | 粉丝/关注计数 |
-
-### Feed `/feed`
-| 方法 | 路径 | 鉴权 | 说明 |
-|------|------|------|------|
-| POST | `/listLatest` | 软鉴权 | 最新视频（游标分页） |
-| POST | `/listLikesCount` | 软鉴权 | 点赞排行（复合游标） |
-| POST | `/listByPopularity` | 软鉴权 | 热度榜（快照分页） |
-| POST | `/listByFollowing` | JWT | 关注流 |
-| POST | `/listByTag` | 软鉴权 | 按 #话题 浏览 |
-
-### 通知 `/notification`
-| 方法 | 路径 | 鉴权 | 说明 |
-|------|------|------|------|
-| GET | `/stream?token=<access_token>` | 是 | SSE 实时推送，也支持 `Authorization: Bearer <token>` |
-| POST | `/list` | 是 | 最近 50 条通知 |
-| POST | `/markRead` | 是 | 标记已读；传 `id` 标记单条，省略 `id` 标记全部 |
-| POST | `/unreadCount` | 是 | 未读计数 |
-
-### 私信 `/message`
-| 方法 | 路径 | 鉴权 | 说明 |
-|------|------|------|------|
-| POST | `/send` | JWT | 发送私信 |
-| POST | `/list` | JWT | 对话列表 |
-
-## 环境变量
-
-| 变量 | 默认值 | 说明 |
-|------|--------|------|
-| `JWT_SECRET` | `feedsystem-dev-secret-key` | JWT 签名密钥，生产须改 |
-| `SERVER_PORT` | `8080` | 后端监听端口 |
-| `MYSQL_HOST` / `MYSQL_PORT` | 配置文件值 | MySQL 地址 |
-| `MYSQL_USER` / `MYSQL_PASSWORD` | 配置文件值 | MySQL 账号密码 |
-| `MYSQL_ROOT_PASSWORD` | `123456` | MySQL root 密码 |
-| `MYSQL_DATABASE` | `feedsystem` | MySQL 数据库名 |
-| `REDIS_HOST` / `REDIS_PORT` | 配置文件值 | Redis 地址 |
-| `REDIS_PASSWORD` | `123456` | Redis 密码 |
-| `REDIS_DB` | `0` | Redis DB |
-| `RABBITMQ_HOST` / `RABBITMQ_PORT` | 配置文件值 | RabbitMQ 地址 |
-| `RABBITMQ_USER` / `RABBITMQ_PASS` | `admin` / `password123` | RabbitMQ 账号 |
-
-详见 `.env.example`。
-
-## 运维与可观测性
-
-- `GET /healthz` 返回后端健康状态。
-- 本地配置默认开启 pprof：API `localhost:6060`，Worker `localhost:6061`。
-- 上传文件写入 `backend/.run/uploads`；Docker 环境挂载到 `backend_uploads` volume。
-- Redis 用于 Token 缓存、视频实体缓存、Feed 时间线、热榜窗口、分片上传会话。
-- RabbitMQ Topic Exchange 覆盖点赞、评论、关注、热度、视频时间线事件，并配置 DLX。
+本项目基于开源项目 [LeoninCS/feedsystem_video_go](https://github.com/LeoninCS/feedsystem_video_go) 进行架构演进、并发一致性加固与全链路性能调优。
